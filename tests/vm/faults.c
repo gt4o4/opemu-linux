@@ -19,8 +19,8 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
-enum { MOV64, POPCNT, CRC32Q, MOVDQU, PCMPISTRI, PCMPGTQ, AESENC, PCLMUL };
-static const char *const iname[] = { "movq", "popcnt", "crc32q", "movdqu", "pcmpistri", "pcmpgtq", "aesenc", "pclmulqdq" };
+enum { MOV64, POPCNT, CRC32Q, MOVDQA, PCMPISTRI, PCMPGTQ, AESENC, PCLMUL };
+static const char *const iname[] = { "movq", "popcnt", "crc32q", "movdqa", "pcmpistri", "pcmpgtq", "aesenc", "pclmulqdq" };
 static const char *const hname[] = { "none", "SEGV", "BUS", "SEGV+BUS" };
 struct outcome { int killed, sig, code; long off; };
 static uint8_t *origin; static int out;
@@ -48,7 +48,7 @@ static struct outcome run(int insn, uint8_t *ea, uint8_t *base, int handlers)
         case MOV64:     __asm__ volatile("movq (%1),%0" : "=r"(r) : "r"(ea)); break;
         case POPCNT:    __asm__ volatile("popcntq (%1),%0" : "=r"(r) : "r"(ea) : "cc"); break;
         case CRC32Q:    __asm__ volatile("crc32q (%1),%0" : "+r"(r) : "r"(ea)); break;
-        case MOVDQU:    __asm__ volatile("movdqu (%0),%%xmm1" : : "r"(ea) : "xmm1"); break;
+        case MOVDQA:    __asm__ volatile("movdqa (%0),%%xmm1" : : "r"(ea) : "xmm1"); break;
         case PCMPISTRI: __asm__ volatile("pcmpistri $12,(%0),%%xmm1" : : "r"(ea) : "xmm1", "rcx", "cc"); break;
         case PCMPGTQ:   __asm__ volatile("pcmpgtq (%0),%%xmm1" : : "r"(ea) : "xmm1"); break;
         case AESENC:    __asm__ volatile("aesenc (%0),%%xmm1" : : "r"(ea) : "xmm1"); break;
@@ -68,11 +68,13 @@ static void print(const char *who, struct outcome o)
     else if (o.killed) printf("  %-10s killed by signal %d\n", who, o.killed);
     else printf("  %-10s handler: signal %d, si_code %d, si_addr base%+ld\n", who, o.sig, o.code, o.off);
 }
-/* where: an SSE operand must be 16-byte aligned, so only the 8-byte forms straddle a page */
+/* An SSE operand must be 16-byte aligned, so only the 8-byte forms straddle a
+ * page.  The reference for the wide ones is the aligned load: Core 2 splits
+ * movdqu in two and reports the second half, base+8, as the address. */
 static void compare(const char *where, uint8_t *ea, uint8_t *base, int wide, int by_ip)
 {
     for (int h = 0; h < 4; h++) {
-        struct outcome ref = run(wide ? MOVDQU : MOV64, ea, base, h);
+        struct outcome ref = run(wide ? MOVDQA : MOV64, ea, base, h);
         for (int i = wide ? PCMPISTRI : POPCNT; i <= (wide ? PCLMUL : CRC32Q); i++) {
             struct outcome got = run(i, ea, base, h);
             if (by_ip) got.off = ref.off;                    /* si_addr is the instruction's own address */
@@ -80,7 +82,7 @@ static void compare(const char *where, uint8_t *ea, uint8_t *base, int wide, int
             if (memcmp(&got, &ref, sizeof got) == 0 && ref.killed != -7) continue;
             bad++;
             printf("not ok: %s, handlers %s\n", where, hname[h]);
-            print(iname[wide ? MOVDQU : MOV64], ref); print(iname[i], got);
+            print(iname[wide ? MOVDQA : MOV64], ref); print(iname[i], got);
         }
     }
 }
