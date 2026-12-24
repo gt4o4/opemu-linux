@@ -31,6 +31,12 @@
  * boots.  mlockall() first: every page of this binary becomes resident, so
  * "fast" is deterministic and the only faults are the ones the test makes.
  *
+ * On FreeBSD (options UD_EMULATE) the same binary runs under linux(4), in a
+ * guest or on the target itself: `selftest $(command -v sysctl)`.  Given
+ * sysctl(8) as its argument it is an ordinary program, reads the switches and
+ * counters from hw.opemu, and leaves out the paths, of which FreeBSD has one.
+ * Nothing else may be using the emulator meanwhile: the counts are exact.
+ *
  * Output is TAP-ish on the serial console and ends with the marker the
  * derivation greps for: `OPEMU-SELFTEST: PASS` or `OPEMU-SELFTEST: FAIL`.
  */
@@ -107,9 +113,21 @@ static int cpu_has_all(void)
 #define ENABLE_PATH "/sys/module/opemu/parameters/enable"
 #define STATS_PATH  "/sys/kernel/debug/opemu/stats"
 
+static const char *g_sysctl;                /* FreeBSD: the path of sysctl(8) */
+static FILE *ctl(const char *args)
+{
+    char c[512]; snprintf(c, sizeof c, "%s %s", g_sysctl, args);
+    return popen(c, "r");
+}
+
 static int read_enable(void)
 {
     char b[8] = {0};
+    if (g_sysctl) {
+        int v = -1; FILE *f = ctl("-n hw.opemu.enable");
+        if (f) { if (fscanf(f, "%d", &v) != 1) v = -1; pclose(f); }
+        return v;
+    }
     int fd = open(ENABLE_PATH, O_RDONLY);
     if (fd < 0) return -1;
     (void) !read(fd, b, sizeof b - 1); close(fd);
@@ -117,6 +135,10 @@ static int read_enable(void)
 }
 static int write_enable(int on)
 {
+    if (g_sysctl) {
+        FILE *f = ctl(on ? "hw.opemu.enable=1 >/dev/null" : "hw.opemu.enable=0 >/dev/null");
+        return f && pclose(f) == 0 ? 0 : -1;
+    }
     int fd = open(ENABLE_PATH, O_WRONLY);
     if (fd < 0) return -1;
     int r = write(fd, on ? "1\n" : "0\n", 2) == 2 ? 0 : -1; close(fd);
@@ -126,15 +148,18 @@ static int read_stats(unsigned long got[F_NR], unsigned long gotp[P_NR])
 {
     memset(got, 0, sizeof(unsigned long) * F_NR);
     memset(gotp, 0, sizeof(unsigned long) * P_NR);
-    FILE *f = fopen(STATS_PATH, "r");
+    FILE *f = g_sysctl ? ctl("hw.opemu.stats hw.opemu.selfcheck_ok") : fopen(STATS_PATH, "r");
     if (!f) return -1;
-    char name[32]; unsigned long v; int seen = 0;
-    while (fscanf(f, "%31s %lu", name, &v) == 2) {
+    char line[64]; unsigned long v; int seen = 0;
+    while (fscanf(f, "%63s %lu", line, &v) == 2) {
+        const char *dot = strrchr(line, '.');              /* hw.opemu.stats.popcnt: */
+        char name[64]; snprintf(name, sizeof name, "%s", dot ? dot + 1 : line);
+        name[strcspn(name, ":")] = 0;
         for (int i = 0; i < F_NR; i++) if (!strcmp(name, fam_name[i])) { got[i] = v; seen++; }
         for (int i = 0; i < P_NR; i++) if (!strcmp(name, path_name[i])) gotp[i] = v;
         if (!strcmp(name, "selfcheck_ok")) g_selfcheck = (int) v;
     }
-    fclose(f);
+    if (g_sysctl) pclose(f); else fclose(f);
     return seen;
 }
 
@@ -275,6 +300,8 @@ static void child_protnone(void *a)
         struct sigaction sa; memset(&sa, 0, sizeof sa);
         sa.sa_sigaction = segv_handler; sa.sa_flags = SA_SIGINFO;
         sigaction(SIGSEGV, &sa, NULL);
+        /* linux(4) looks this fault up as SIGBUS, for a plain load too (faults.c) */
+        if (g_sysctl) sigaction(SIGBUS, &sa, NULL);
     }
     volatile uint64_t r; __asm__ volatile("popcntq (%1),%0" : "=r"(r) : "r"(g_protnone) : "memory");
     _exit(44);                                           /* it returned: wrong */
@@ -498,7 +525,7 @@ static void run_families(int lacking)
         check(WIFEXITED(st) && WEXITSTATUS(st) == 42, "PROT_NONE operand -> SIGSEGV with si_addr = the page", "status=%x", st);
         handled = 0;
         st = run_child(child_protnone, &handled);
-        check(WIFSIGNALED(st) && WTERMSIG(st) == SIGSEGV, "PROT_NONE operand, no handler -> killed by SIGSEGV", "status=%x", st);
+        check(WIFSIGNALED(st) && WTERMSIG(st) == (g_sysctl ? SIGBUS : SIGSEGV), "PROT_NONE operand, no handler -> killed as by a plain load", "status=%x", st);
         expect[F_SEGV] += 2; expect_path[P_FALLBACK] += 2; expect_path[P_OPERAND_FALLBACK] += 2;
         st = run_child(child_ud2, NULL);
         check(WIFSIGNALED(st) && WTERMSIG(st) == SIGILL, "ud2 still dies of SIGILL (pass-through)", "status=%x", st);
@@ -563,7 +590,7 @@ static void run_families(int lacking)
       check(istri_sranges(ra, rb) == 1, "pcmpistri $0x06: signed range [-16,16] catches -4 at 1 (unsigned would give 16)", ""); }
 }
 
-int main(void)
+static void pid1_setup(void)
 {
     /* PID 1 in a one-file initramfs: make ourselves a console and the
      * mounts the checks need. */
@@ -575,15 +602,21 @@ int main(void)
     mount("sysfs", "/sys", "sysfs", 0, "");
     mount("proc", "/proc", "proc", 0, "");
     mount("debugfs", "/sys/kernel/debug", "debugfs", 0, "");
+}
+
+int main(int argc, char **argv)
+{
+    if (argc > 1) { g_sysctl = argv[1]; setvbuf(stdout, NULL, _IONBF, 0); }
+    else pid1_setup();
 
     const int lacking = !cpu_has_all();
     uint32_t ecx; cpuid1(&ecx);
     say("# opemu selftest: cpuid.1:ecx=%08x -> CPU %s the emulated features\n", ecx, lacking ? "LACKS" : "HAS ALL");
     /* every page of this binary resident: the fast path is then deterministic */
-    check(mlockall(MCL_CURRENT) == 0, "mlockall(MCL_CURRENT)", "failed");
+    if (!g_sysctl) check(mlockall(MCL_CURRENT) == 0, "mlockall(MCL_CURRENT)", "failed");
 
     int en = read_enable();
-    check(en >= 0, "kernel has CONFIG_X86_UD_EMULATE (" ENABLE_PATH " exists)", "missing");
+    check(en >= 0, g_sysctl ? "kernel has options UD_EMULATE (hw.opemu exists)" : "kernel has CONFIG_X86_UD_EMULATE (" ENABLE_PATH " exists)", "missing");
     if (en < 0) goto done;
     check(en == lacking, lacking ? "emulator enabled at boot (CPU lacks features)" : "emulator stayed disabled (CPU has everything)", "enable=%d", en);
 
@@ -595,30 +628,33 @@ int main(void)
         check(write_enable(1) == 0 && read_enable() == 1, "enable=1 restored", "");
     }
 
+    unsigned long base[F_NR], got[F_NR], gotp[P_NR];
+    read_stats(base, gotp);                                /* zero in a fresh guest, not on a target in use */
     g_protnone = mmap(NULL, 4096, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     run_families(lacking);
 
-    unsigned long got[F_NR], gotp[P_NR];
     int seen = read_stats(got, gotp);
+    for (int i = 0; i < F_NR; i++) got[i] -= base[i];
     check(seen == F_NR, "stats file lists every counter", "seen %d of %d", seen, F_NR);
     for (int i = 0; i < F_NR; i++) {
         unsigned long want = lacking ? expect[i] : 0;
         check(got[i] == want, fam_name[i], "counter %lu, expected exactly %lu", got[i], want);
     }
-    for (int i = 0; i < P_NR; i++) {
+    if (!g_sysctl) for (int i = 0; i < P_NR; i++) {
         unsigned long want = lacking ? expect_path[i] : 0;
         check(gotp[i] == want, path_name[i], "counter %lu, expected exactly %lu", gotp[i], want);
     }
-    { unsigned long served = 0; for (int i = 0; i < F_NR; i++) if (i != F_COMPAT32) served += got[i];
+    if (!g_sysctl) { unsigned long served = 0; for (int i = 0; i < F_NR; i++) if (i != F_COMPAT32) served += got[i];
       check(gotp[P_FAST] + gotp[P_FALLBACK] == served, "every served trap took exactly one path", "%lu + %lu != %lu", gotp[P_FAST], gotp[P_FALLBACK], served); }
-    check(g_selfcheck == 1, "boot self-check of the matcher against the kernel's decoder passed", "selfcheck_ok=%d", g_selfcheck);
+    check(g_selfcheck == 1, "boot self-check of the matcher passed", "selfcheck_ok=%d", g_selfcheck);
     say("# stats:"); for (int i = 0; i < F_NR; i++) say(" %s=%lu", fam_name[i], got[i]);
-    for (int i = 0; i < P_NR; i++) say(" %s=%lu", path_name[i], gotp[i]);
+    if (!g_sysctl) for (int i = 0; i < P_NR; i++) say(" %s=%lu", path_name[i], gotp[i]);
     say("\n");
 
 done:
     say("# %d checks, %d failures\n", checks, failures);
     say("OPEMU-SELFTEST: %s\n", failures ? "FAIL" : "PASS");
+    if (g_sysctl) return failures ? 1 : 0;
     sync();
     reboot(RB_POWER_OFF);
     sleep(5);
